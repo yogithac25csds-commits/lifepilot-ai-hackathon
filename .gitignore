@@ -139,3 +139,14 @@ backend/*.db
 backend/*.db-journal
 backend/*.db-shm
 backend/*.db-wal
+backend/*.db.bak
+*.db.bak
+*.sqlite
+*.sqlite3
+
+# Private uploads and backend secrets
+backend/uploads/
+uploads/
+backend/.env
+backend/.env.*
+!backend/.env.example
