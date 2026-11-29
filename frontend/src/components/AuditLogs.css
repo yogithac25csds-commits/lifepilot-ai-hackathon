@@ -1,0 +1,303 @@
+
+.audit-page {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  min-width: 0;
+}
+
+.audit-hero {
+  background: linear-gradient(
+    135deg,
+    #172554,
+    #4338ca,
+    #7c3aed
+  );
+  color: white;
+  padding: 32px;
+  border-radius: 20px;
+}
+
+.audit-hero span {
+  font-size: 11px;
+  letter-spacing: 2px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.audit-hero h1 {
+  font-size: 32px;
+  margin: 12px 0;
+}
+
+.audit-hero p {
+  color: #e0e7ff;
+  margin: 0;
+  line-height: 1.6;
+}
+
+.audit-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.audit-stat {
+  background: white;
+  border: 1px solid #e5e7eb;
+  padding: 22px;
+  border-radius: 16px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.03);
+}
+
+.audit-stat small {
+  color: #64748b;
+  font-size: 13px;
+}
+
+.audit-stat h2 {
+  margin: 12px 0 0;
+  font-size: 32px;
+}
+
+.audit-green {
+  color: #059669;
+}
+
+.audit-red {
+  color: #dc2626;
+}
+
+.audit-purple {
+  color: #7c3aed;
+}
+
+.audit-card {
+  background: white;
+  border: 1px solid #e5e7eb;
+  border-radius: 18px;
+  padding: 24px;
+  min-width: 0;
+}
+
+.audit-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.audit-heading h2 {
+  margin: 0 0 8px;
+}
+
+.audit-heading p {
+  color: #64748b;
+  font-size: 13px;
+  margin: 0;
+}
+
+.audit-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.audit-primary-btn,
+.audit-secondary-btn {
+  padding: 11px 16px;
+  border-radius: 9px;
+  font-weight: 600;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.audit-primary-btn {
+  background: #6550e8;
+  color: white;
+  border: none;
+}
+
+.audit-primary-btn:hover {
+  background: #5140c9;
+}
+
+.audit-secondary-btn {
+  background: white;
+  color: #334155;
+  border: 1px solid #dbe1ea;
+}
+
+.audit-secondary-btn:hover {
+  background: #f1f5f9;
+}
+
+.audit-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.audit-filters input,
+.audit-filters select {
+  border: 1px solid #dbe1ea;
+  border-radius: 9px;
+  padding: 11px 12px;
+  font-size: 13px;
+  background: white;
+  color: #334155;
+  outline: none;
+}
+
+.audit-filters input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.audit-filters input:focus,
+.audit-filters select:focus {
+  border-color: #6550e8;
+}
+
+.audit-table-wrapper {
+  overflow-x: auto;
+  width: 100%;
+}
+
+.audit-table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 850px;
+}
+
+.audit-table th {
+  text-align: left;
+  background: #f8fafc;
+  padding: 15px 12px;
+  color: #64748b;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.audit-table td {
+  border-bottom: 1px solid #e5e7eb;
+  padding: 18px 12px;
+  font-size: 12px;
+  vertical-align: top;
+  color: #334155;
+}
+
+.audit-table td strong {
+  font-size: 12px;
+}
+
+.audit-table tr:hover {
+  background: #fafaff;
+}
+
+.audit-permission {
+  display: inline-block;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.audit-allow {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.audit-deny {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.audit-warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.audit-stop-label {
+  display: block;
+  color: #7c3aed;
+  font-size: 10px;
+  margin-top: 8px;
+}
+
+.audit-table summary {
+  cursor: pointer;
+  color: #6550e8;
+  font-weight: 600;
+}
+
+.audit-details {
+  margin-top: 12px;
+  background: #f8fafc;
+  padding: 12px;
+  border-radius: 8px;
+  width: 220px;
+  overflow-wrap: anywhere;
+}
+
+.audit-details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.audit-empty {
+  text-align: center;
+  padding: 40px 20px;
+  color: #64748b;
+}
+
+.audit-error {
+  background: #fee2e2;
+  color: #991b1b;
+  padding: 14px;
+  border-radius: 9px;
+  margin-bottom: 15px;
+}
+
+.audit-privacy {
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  padding: 20px;
+  border-radius: 12px;
+  color: #3730a3;
+}
+
+.audit-privacy p {
+  font-size: 13px;
+  line-height: 1.6;
+  margin-bottom: 0;
+}
+
+@media (max-width: 1000px) {
+  .audit-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .audit-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .audit-card {
+    padding: 16px;
+  }
+
+  .audit-hero {
+    padding: 24px;
+  }
+
+  .audit-filters {
+    flex-direction: column;
+  }
+}

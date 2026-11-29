@@ -57,11 +57,26 @@ function startStep(db, runId, stepIndex) {
 
 function finishStep(db, runId, stepIndex, status, message = '') {
   const now = new Date().toISOString();
-  db.prepare('UPDATE agent_steps SET status = ?, endedAt = ?, message = ? WHERE runId = ? AND stepIndex = ?')
-    .run(status, now, message, runId, stepIndex);
-  if (status === 'Completed') {
-    db.prepare('UPDATE agent_runs SET completedSteps = completedSteps + 1 WHERE id = ?').run(runId);
-  }
+
+  const updateStep = db.transaction(() => {
+    db.prepare(`
+      UPDATE agent_steps
+      SET status = ?, endedAt = ?, message = ?
+      WHERE runId = ? AND stepIndex = ?
+    `).run(status, now, message, runId, stepIndex);
+
+    db.prepare(`
+      UPDATE agent_runs
+      SET completedSteps = (
+        SELECT COUNT(*)
+        FROM agent_steps
+        WHERE runId = ? AND status = 'Completed'
+      )
+      WHERE id = ?
+    `).run(runId, runId);
+  });
+
+  updateStep();
 }
 
 function finalizeRun(db, runId, startedAtMs, updates) {
@@ -88,16 +103,29 @@ function finalizeRun(db, runId, startedAtMs, updates) {
 }
 
 function getRunDetails(db, runId) {
-  const run = db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId);
+  const run = db.prepare(
+    'SELECT * FROM agent_runs WHERE id = ?'
+  ).get(runId);
+
   if (!run) return null;
-  const steps = db.prepare('SELECT * FROM agent_steps WHERE runId = ? ORDER BY stepIndex ASC').all(runId);
-  const logs = db.prepare('SELECT * FROM audit_logs WHERE runId = ? ORDER BY id ASC').all(runId).map((l) => ({
+
+  const steps = db.prepare(
+    'SELECT * FROM agent_steps WHERE runId = ? ORDER BY stepIndex ASC'
+  ).all(runId);
+
+  const logs = db.prepare(
+    'SELECT * FROM audit_logs WHERE runId = ? ORDER BY id ASC'
+  ).all(runId).map((l) => ({
     ...l,
     success: Boolean(l.success),
     isStopEvent: Boolean(l.isStopEvent),
   }));
+
   return {
     ...run,
+    completedSteps: steps.filter(
+      step => step.status === 'Completed'
+    ).length,
     killSwitchTriggered: Boolean(run.killSwitchTriggered),
     requiresApproval: Boolean(run.requiresApproval),
     inputMeta: JSON.parse(run.inputMetaJson || '{}'),
@@ -176,15 +204,16 @@ async function executeRunPipeline(db, runId, startedAtMs, {
     let lastExtractErr = null;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
-        extraction = await runWithTimeout(
-          () => reasonAboutDocument({
-            extractedText: processedDoc.extractedText,
-            filename: processedDoc.filename,
-            allowExternalAi,
-          }),
-          stepTimeoutMs,
-          controller.signal
-        );
+extraction = await runWithTimeout(
+  (signal) => reasonAboutDocument({
+    extractedText: processedDoc.extractedText,
+    filename: processedDoc.filename,
+    allowMockAi: process.env.ENABLE_MOCK_AI === 'true',
+    signal,
+  }),
+  stepTimeoutMs,
+  controller.signal
+);
         break;
       } catch (err) {
         lastExtractErr = err;
@@ -595,8 +624,9 @@ function approveRunAction(db, runId, overrides = {}) {
       hasAmbiguousDeadlines: false,
     },
   });
+  if (recheckSafety.blocked || recheckSafety.requiresApproval) {
 
-  if (recheckSafety.blocked) {
+  
     const err = new Error(`Revalidation blocked execution: ${recheckSafety.findings.map((f) => f.message).join(' ')}`);
     err.code = 'REVALIDATION_BLOCKED';
     recordAuditEvent(db, {

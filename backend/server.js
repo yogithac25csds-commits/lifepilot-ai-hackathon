@@ -1,8 +1,9 @@
-
 const express = require('express');
 const cors = require('cors');
-const db = require('./database');
+
 require('dotenv').config();
+
+const db = require('./database');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -10,6 +11,7 @@ const PORT = process.env.PORT || 5000;
 // Import routes
 const taskRoutes = require('./routes/taskRoutes');
 const agentRoutes = require('./routes/agentRoutes');
+const plannerRoutes = require('./routes/plannerRoutes');
 
 // Middleware
 app.use(cors());
@@ -28,13 +30,18 @@ app.get('/api/health', (req, res) => {
   res.json({
     success: true,
     message: 'LifePilot AI API is working!',
-    aiEngineMode: process.env.GEMINI_API_KEY ? 'gemini-ready' : 'deterministic-fallback'
+    aiEngineMode:
+      process.env.ENABLE_MOCK_AI === 'true'
+        ? 'mock-ai'
+        : 'deterministic-fallback',
+    externalAiEnabled: false
   });
 });
 
 // APIs
 app.use('/api/tasks', taskRoutes);
 app.use('/api/agent', agentRoutes);
+app.use('/api/planner', plannerRoutes);
 
 // Start server when run directly
 if (require.main === module) {
