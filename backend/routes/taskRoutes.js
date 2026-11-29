@@ -1,17 +1,20 @@
 
 const express = require('express');
-
 const router = express.Router();
-
-// Temporary task storage
-let tasks = [];
-let nextId = 1;
+const db = require('../database');
 
 // GET: Retrieve all tasks
 router.get('/', (req, res) => {
+  const tasks = db.prepare(
+    'SELECT * FROM tasks ORDER BY id DESC'
+  ).all();
+
   res.json({
     success: true,
-    tasks: tasks
+    tasks: tasks.map(task => ({
+      ...task,
+      completed: Boolean(task.completed)
+    }))
   });
 });
 
@@ -19,37 +22,47 @@ router.get('/', (req, res) => {
 router.post('/', (req, res) => {
   const { title, description, priority, dueDate } = req.body;
 
-  if (!title || !title.trim()) {
+  if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({
       success: false,
       message: 'Task title is required'
     });
   }
 
-  const newTask = {
-    id: nextId++,
-    title: title.trim(),
-    description: description || '',
-    priority: priority || 'Medium',
-    dueDate: dueDate || '',
-    completed: false,
-    createdAt: new Date().toISOString()
-  };
+  const createdAt = new Date().toISOString();
 
-  tasks.push(newTask);
+  const result = db.prepare(`
+    INSERT INTO tasks
+    (title, description, priority, dueDate, completed, createdAt)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    title.trim(),
+    description || '',
+    priority || 'Medium',
+    dueDate || '',
+    0,
+    createdAt
+  );
+
+  const task = db.prepare(
+    'SELECT * FROM tasks WHERE id = ?'
+  ).get(result.lastInsertRowid);
 
   res.status(201).json({
     success: true,
     message: 'Task created successfully',
-    task: newTask
+    task: {
+      ...task,
+      completed: Boolean(task.completed)
+    }
   });
 });
 
-// PATCH: Update task completion
+// PATCH: Complete or undo a task
 router.patch('/:id/complete', (req, res) => {
-  const task = tasks.find(
-    (item) => item.id === Number(req.params.id)
-  );
+  const task = db.prepare(
+    'SELECT * FROM tasks WHERE id = ?'
+  ).get(req.params.id);
 
   if (!task) {
     return res.status(404).json({
@@ -58,29 +71,34 @@ router.patch('/:id/complete', (req, res) => {
     });
   }
 
-  task.completed = !task.completed;
+  const newStatus = task.completed ? 0 : 1;
+
+  db.prepare(
+    'UPDATE tasks SET completed = ? WHERE id = ?'
+  ).run(newStatus, task.id);
 
   res.json({
     success: true,
     message: 'Task status updated',
-    task: task
+    task: {
+      ...task,
+      completed: Boolean(newStatus)
+    }
   });
 });
 
 // DELETE: Delete a task
 router.delete('/:id', (req, res) => {
-  const taskIndex = tasks.findIndex(
-    (item) => item.id === Number(req.params.id)
-  );
+  const result = db.prepare(
+    'DELETE FROM tasks WHERE id = ?'
+  ).run(req.params.id);
 
-  if (taskIndex === -1) {
+  if (result.changes === 0) {
     return res.status(404).json({
       success: false,
       message: 'Task not found'
     });
   }
-
-  tasks.splice(taskIndex, 1);
 
   res.json({
     success: true,
