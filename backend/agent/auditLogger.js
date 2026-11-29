@@ -8,6 +8,9 @@ const SENSITIVE_KEYS = new Set([
   'token',
   'rawtext',
   'extractedtext',
+  'documenttext',
+  'content',
+  'body',
   'buffer',
 ]);
 
@@ -15,10 +18,11 @@ function redactString(value) {
   if (typeof value !== 'string') return value;
   let redacted = value
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_API_KEY]')
-    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]');
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
 
-  if (redacted.length > 400) {
-    redacted = `${redacted.slice(0, 400)}... [TRUNCATED len=${value.length}]`;
+  if (redacted.length > 320) {
+    redacted = `${redacted.slice(0, 320)}... [TRUNCATED len=${value.length}]`;
   }
   return redacted;
 }
@@ -90,7 +94,17 @@ function recordAuditEvent(db, {
   );
 }
 
-function queryAuditLogs(db, { runId, toolName, permissionDecision, success, search, limit = 100 } = {}) {
+function queryAuditLogs(db, {
+  runId,
+  toolName,
+  permissionDecision,
+  success,
+  isStopEvent,
+  from,
+  to,
+  search,
+  limit = 100,
+} = {}) {
   const clauses = [];
   const params = [];
 
@@ -110,10 +124,22 @@ function queryAuditLogs(db, { runId, toolName, permissionDecision, success, sear
     clauses.push('success = ?');
     params.push(success === true || success === 'true' || success === '1' ? 1 : 0);
   }
+  if (isStopEvent !== undefined && isStopEvent !== '') {
+    clauses.push('isStopEvent = ?');
+    params.push(isStopEvent === true || isStopEvent === 'true' || isStopEvent === '1' ? 1 : 0);
+  }
+  if (from) {
+    clauses.push('timestamp >= ?');
+    params.push(from);
+  }
+  if (to) {
+    clauses.push('timestamp <= ?');
+    params.push(to);
+  }
   if (search) {
-    clauses.push('(action LIKE ? OR toolName LIKE ? OR error LIKE ? OR sanitizedOutput LIKE ?)');
+    clauses.push('(runId LIKE ? OR action LIKE ? OR toolName LIKE ? OR error LIKE ? OR sanitizedOutput LIKE ?)');
     const pattern = `%${search}%`;
-    params.push(pattern, pattern, pattern, pattern);
+    params.push(pattern, pattern, pattern, pattern, pattern);
   }
 
   const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';

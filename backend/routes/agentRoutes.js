@@ -2,13 +2,23 @@ const express = require('express');
 const multer = require('multer');
 const db = require('../database');
 const { getSyntheticSamples } = require('../agent/sampleDocuments');
-const { runLifeAdminWorkflow, getRunDetails, approveRunAction, rejectRunAction } = require('../agent/workflowExecutor');
-const { getControlState, activateKillSwitch, restartController } = require('../agent/executionController');
+const {
+  runLifeAdminWorkflow,
+  startLifeAdminWorkflowAsync,
+  getRunDetails,
+  approveRunAction,
+  rejectRunAction,
+} = require('../agent/workflowExecutor');
+const {
+  getControlState,
+  hasActiveRun,
+  activateKillSwitch,
+  restartController,
+} = require('../agent/executionController');
 const { queryAuditLogs } = require('../agent/auditLogger');
 
 const router = express.Router();
 
-// Memory-backed multer upload with hard ceiling (6 MB) so invalid formats reach inputProcessor for safe rejection & audit logging
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 6 * 1024 * 1024 },
@@ -26,7 +36,7 @@ function handleUpload(req, res, next) {
   });
 }
 
-// GET /api/agent/samples — Synthetic sample documents for safe demonstration & testing
+// GET /api/agent/samples — Synthetic sample documents
 router.get('/samples', (req, res) => {
   res.json({
     success: true,
@@ -34,16 +44,20 @@ router.get('/samples', (req, res) => {
   });
 });
 
-// GET /api/agent/status — Current control state, kill switch, and latest run
+// GET /api/agent/status — Live backend control state, active run, and latest run
 router.get('/status', (req, res) => {
   const control = getControlState(db);
-  const latestRun = db.prepare('SELECT * FROM agent_runs ORDER BY createdAt DESC LIMIT 1').get();
+  const runningRow = db.prepare("SELECT id FROM agent_runs WHERE status = 'Running' ORDER BY createdAt DESC LIMIT 1").get();
+  const latestRun = runningRow || db.prepare('SELECT id FROM agent_runs ORDER BY createdAt DESC LIMIT 1').get();
+  const latestDetails = latestRun ? getRunDetails(db, latestRun.id) : null;
 
   let status = 'Idle';
   if (control && (control.killSwitchActive || control.requiresRestart)) {
     status = 'Stopped';
-  } else if (latestRun) {
-    status = latestRun.status;
+  } else if (hasActiveRun(db)) {
+    status = 'Running';
+  } else if (latestDetails) {
+    status = latestDetails.status;
   }
 
   res.json({
@@ -56,11 +70,11 @@ router.get('/status', (req, res) => {
       activatedAt: control?.activatedAt || '',
       reason: control?.reason || '',
     },
-    latestRun: latestRun ? getRunDetails(db, latestRun.id) : null,
+    latestRun: latestDetails,
   });
 });
 
-// POST /api/agent/run — Execute autonomous Life Admin document-to-task workflow
+// POST /api/agent/run — Execute autonomous Life Admin workflow (sync or async live polling mode)
 router.post('/run', handleUpload, async (req, res) => {
   try {
     let text = req.body?.text || '';
@@ -80,23 +94,47 @@ router.post('/run', handleUpload, async (req, res) => {
       mimeType = sample.mimeType;
     }
 
-    const simulatedDelayMs = Number(req.body?.simulatedDelayMs) || 0;
+    const simulatedDelayMs = Math.min(Math.max(Number(req.body?.simulatedDelayMs) || 0, 0), 5000);
+    const stepTimeoutMs = req.body?.stepTimeoutMs
+      ? Math.min(Math.max(Number(req.body.stepTimeoutMs), 20), 30000)
+      : undefined;
+    const workflowTimeoutMs = req.body?.workflowTimeoutMs
+      ? Math.min(Math.max(Number(req.body.workflowTimeoutMs), 50), 60000)
+      : undefined;
+    const isAsync = req.body?.async === true || req.body?.async === 'true' || req.query?.async === 'true';
+    const storeDocumentText = req.body?.storeDocumentText !== false && req.body?.storeDocumentText !== 'false';
+    const allowExternalAi = req.body?.allowExternalAi === true || req.body?.allowExternalAi === 'true';
 
-    const runResult = await runLifeAdminWorkflow(db, {
+    const options = {
       file: req.file || null,
       text,
       filename,
       mimeType,
-      simulatedDelayMs: Math.min(Math.max(simulatedDelayMs, 0), 5000),
-    });
+      simulatedDelayMs,
+      stepTimeoutMs,
+      workflowTimeoutMs,
+      storeDocumentText,
+      allowExternalAi,
+    };
 
+    if (isAsync) {
+      const runSnapshot = startLifeAdminWorkflowAsync(db, options);
+      return res.status(202).json({
+        success: true,
+        async: true,
+        runId: runSnapshot.id,
+        run: runSnapshot,
+      });
+    }
+
+    const runResult = await runLifeAdminWorkflow(db, options);
     const httpCode = runResult.status === 'Failed' ? 422 : 200;
     return res.status(httpCode).json({
       success: runResult.status === 'Completed' || runResult.status === 'Waiting for Approval',
       run: runResult,
     });
   } catch (err) {
-    const code = err.code === 'KILL_SWITCH_ACTIVE' ? 409 : 400;
+    const code = (err.code === 'KILL_SWITCH_ACTIVE' || err.code === 'CONCURRENT_RUN_ACTIVE') ? 409 : 400;
     return res.status(code).json({
       success: false,
       code: err.code || 'AGENT_ERROR',
@@ -118,7 +156,7 @@ router.get('/runs', (req, res) => {
   });
 });
 
-// GET /api/agent/runs/:id — Get full run details, steps, and audit logs
+// GET /api/agent/runs/:id — Live poll run details, steps, and audit logs
 router.get('/runs/:id', (req, res) => {
   const details = getRunDetails(db, req.params.id);
   if (!details) {
@@ -133,21 +171,21 @@ router.get('/runs/:id', (req, res) => {
   });
 });
 
-// POST /api/agent/runs/:id/approve — Approve a paused Waiting for Approval run
+// POST /api/agent/runs/:id/approve — Revalidate and execute Waiting for Approval run
 router.post('/runs/:id/approve', (req, res) => {
   try {
-    const updated = approveRunAction(db, req.params.id);
+    const updated = approveRunAction(db, req.params.id, req.body || {});
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Agent run not found.' });
     }
     return res.json({ success: true, run: updated });
   } catch (err) {
-    const code = err.code === 'KILL_SWITCH_ACTIVE' || err.code === 'DUPLICATE_TASK' ? 409 : 400;
-    return res.status(code).json({ success: false, message: err.message });
+    const code = (err.code === 'KILL_SWITCH_ACTIVE' || err.code === 'DUPLICATE_TASK') ? 409 : 400;
+    return res.status(code).json({ success: false, code: err.code || 'APPROVAL_ERROR', message: err.message });
   }
 });
 
-// POST /api/agent/runs/:id/reject — Reject a paused Waiting for Approval run
+// POST /api/agent/runs/:id/reject — Reject Waiting for Approval run safely
 router.post('/runs/:id/reject', (req, res) => {
   try {
     const updated = rejectRunAction(db, req.params.id, req.body?.reason);
@@ -160,13 +198,13 @@ router.post('/runs/:id/reject', (req, res) => {
   }
 });
 
-// POST /api/agent/kill — Activate backend Emergency Kill Switch
+// POST /api/agent/kill — Activate Emergency Kill Switch (halts active + blocks future runs)
 router.post('/kill', (req, res) => {
   const reason = req.body?.reason || 'Emergency Stop activated from Agent Control Centre';
   const control = activateKillSwitch(db, reason);
   res.json({
     success: true,
-    message: 'Emergency Kill Switch activated. All active runs stopped and new executions blocked until explicit restart.',
+    message: 'Emergency Kill Switch activated. Active workflows stopped and future runs blocked until explicit restart.',
     control: {
       killSwitchActive: Boolean(control.killSwitchActive),
       requiresRestart: Boolean(control.requiresRestart),
@@ -198,6 +236,9 @@ router.get('/audit-logs', (req, res) => {
     toolName: req.query.toolName,
     permissionDecision: req.query.permissionDecision,
     success: req.query.success,
+    isStopEvent: req.query.isStopEvent,
+    from: req.query.from,
+    to: req.query.to,
     search: req.query.search,
     limit: req.query.limit,
   });
@@ -206,6 +247,59 @@ router.get('/audit-logs', (req, res) => {
     count: logs.length,
     logs,
   });
+});
+
+// GET /api/agent/audit-logs/export — Download sanitized audit trail JSON
+router.get('/audit-logs/export', (req, res) => {
+  const logs = queryAuditLogs(db, {
+    runId: req.query.runId,
+    toolName: req.query.toolName,
+    permissionDecision: req.query.permissionDecision,
+    success: req.query.success,
+    isStopEvent: req.query.isStopEvent,
+    from: req.query.from,
+    to: req.query.to,
+    search: req.query.search,
+    limit: req.query.limit || 500,
+  });
+
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    project: 'LifePilot AI',
+    team: 'Techtonic',
+    sanitized: true,
+    count: logs.length,
+    logs,
+  };
+
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', 'attachment; filename="lifepilot-audit-logs.json"');
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+// GET /api/agent/documents — List local document metadata (no raw text exposed in list)
+router.get('/documents', (req, res) => {
+  const rows = db.prepare(`
+    SELECT id, filename, mimeType, sizeBytes, docType, summary, extractedDataJson, status, createdAt
+    FROM documents ORDER BY id DESC LIMIT 50
+  `).all();
+
+  res.json({
+    success: true,
+    documents: rows.map((d) => ({
+      ...d,
+      extractedData: JSON.parse(d.extractedDataJson || '{}'),
+    })),
+  });
+});
+
+// DELETE /api/agent/documents/:id — Delete locally stored document record
+router.delete('/documents/:id', (req, res) => {
+  const result = db.prepare('DELETE FROM documents WHERE id = ?').run(req.params.id);
+  if (result.changes === 0) {
+    return res.status(404).json({ success: false, message: 'Document not found.' });
+  }
+  return res.json({ success: true, message: 'Local document record deleted.' });
 });
 
 module.exports = router;

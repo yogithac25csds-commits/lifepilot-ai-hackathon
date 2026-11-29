@@ -160,6 +160,8 @@ const defaultSettings = [
   ["morningReminderTime", "09:00"],
   ["reminder24hEnabled", "true"],
   ["reminder30mEnabled", "true"],
+  ["allowExternalAiTransmission", "false"],
+  ["storeDocumentTextLocally", "true"],
 ];
 
 const insertSetting = db.prepare(`

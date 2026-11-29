@@ -1,19 +1,22 @@
 const crypto = require('crypto');
 const { processAgentInput } = require('./inputProcessor');
 const { reasonAboutDocument } = require('./reasoningEngine');
-const { scanAndValidate } = require('./safetyValidator');
+const { scanAndValidate, isValidIsoDate, isValidTime } = require('./safetyValidator');
 const { executeTool } = require('./toolRegistry');
 const { verifyDatabaseChanges } = require('./resultVerifier');
 const { recordAuditEvent } = require('./auditLogger');
 const {
   MAX_RETRIES,
   STEP_TIMEOUT_MS,
+  WORKFLOW_TIMEOUT_MS,
   activeRuns,
   getControlState,
+  hasActiveRun,
   registerRunController,
   unregisterRunController,
   assertCanProceed,
   runWithTimeout,
+  cancellableDelay,
 } = require('./executionController');
 
 const WORKFLOW_STEPS = [
@@ -47,8 +50,8 @@ function createRunRecord(db, runId, workflowType, inputMeta) {
 function startStep(db, runId, stepIndex) {
   const stepName = WORKFLOW_STEPS[stepIndex - 1];
   const now = new Date().toISOString();
-  db.prepare('UPDATE agent_runs SET currentStep = ? WHERE id = ?').run(stepName, runId);
-  db.prepare("UPDATE agent_steps SET status = 'Running', startedAt = ? WHERE runId = ? AND stepIndex = ?")
+  db.prepare("UPDATE agent_runs SET currentStep = ? WHERE id = ? AND status = 'Running'").run(stepName, runId);
+  db.prepare("UPDATE agent_steps SET status = 'Running', startedAt = ? WHERE runId = ? AND stepIndex = ? AND status = 'Pending'")
     .run(now, runId, stepIndex);
 }
 
@@ -104,25 +107,32 @@ function getRunDetails(db, runId) {
   };
 }
 
-async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'document.txt', mimeType = 'text/plain', simulatedDelayMs = 0 } = {}) {
+function validatePreLaunch(db) {
   const control = getControlState(db);
   if (control && (control.killSwitchActive || control.requiresRestart)) {
-    const err = new Error('Agent is currently halted by the Emergency Kill Switch. Explicit Restart is required before running a new workflow.');
+    const err = new Error('Agent is halted by the Emergency Kill Switch. Explicit Restart is required before running a new workflow.');
     err.code = 'KILL_SWITCH_ACTIVE';
     throw err;
   }
 
-  const runId = `run_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-  const startedAtMs = Date.now();
-  const inputMeta = {
-    filename: file ? file.originalname : filename,
-    mimeType: file ? file.mimetype : mimeType,
-    sizeBytes: file ? file.size : Buffer.byteLength(String(text || ''), 'utf8'),
-  };
+  if (hasActiveRun(db)) {
+    const err = new Error('Another autonomous workflow is currently running. Concurrent runs are blocked to prevent duplicate writes.');
+    err.code = 'CONCURRENT_RUN_ACTIVE';
+    throw err;
+  }
+}
 
-  createRunRecord(db, runId, 'life_admin_document_to_task', inputMeta);
-  const controller = registerRunController(runId);
-
+async function executeRunPipeline(db, runId, startedAtMs, {
+  file = null,
+  text = '',
+  filename = 'document.txt',
+  mimeType = 'text/plain',
+  simulatedDelayMs = 0,
+  stepTimeoutMs = STEP_TIMEOUT_MS,
+  storeDocumentText = true,
+  allowExternalAi = false,
+} = {}) {
+  const controller = activeRuns.get(runId)?.controller;
   let currentStepIdx = 1;
   let processedDoc = null;
   let extraction = null;
@@ -137,7 +147,7 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
     startStep(db, runId, 1);
     processedDoc = await runWithTimeout(
       () => processAgentInput({ file, text, filename, mimeType }),
-      STEP_TIMEOUT_MS,
+      stepTimeoutMs,
       controller.signal
     );
     finishStep(db, runId, 1, 'Completed', `Validated ${processedDoc.mimeType} (${processedDoc.charCount} chars)`);
@@ -152,7 +162,11 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
     });
 
     if (simulatedDelayMs > 0) {
-      await runWithTimeout(() => new Promise((r) => setTimeout(r, simulatedDelayMs)), STEP_TIMEOUT_MS, controller.signal);
+      await runWithTimeout(
+        (sig) => cancellableDelay(simulatedDelayMs, sig),
+        Math.max(stepTimeoutMs, 100),
+        controller.signal
+      );
     }
 
     // STEP 2: Extract Document Intelligence (with bounded retry)
@@ -163,14 +177,18 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
         extraction = await runWithTimeout(
-          () => reasonAboutDocument({ extractedText: processedDoc.extractedText, filename: processedDoc.filename }),
-          STEP_TIMEOUT_MS,
+          () => reasonAboutDocument({
+            extractedText: processedDoc.extractedText,
+            filename: processedDoc.filename,
+            allowExternalAi,
+          }),
+          stepTimeoutMs,
           controller.signal
         );
         break;
       } catch (err) {
         lastExtractErr = err;
-        if (err.code === 'KILL_SWITCH_ACTIVE' || attempt === MAX_RETRIES) throw err;
+        if (err.code === 'KILL_SWITCH_ACTIVE' || err.code === 'STEP_TIMEOUT' || attempt === MAX_RETRIES) throw err;
       }
     }
     if (!extraction && lastExtractErr) throw lastExtractErr;
@@ -180,7 +198,7 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       runId,
       action: 'REASON_AND_EXTRACT',
       toolName: 'reasoningEngine',
-      sanitizedInput: { contentHash: processedDoc.contentHash, filename: processedDoc.filename },
+      sanitizedInput: { contentHash: processedDoc.contentHash, filename: processedDoc.filename, allowExternalAi: Boolean(allowExternalAi) },
       sanitizedOutput: {
         engineMode: extraction.engineMode,
         usedFallback: extraction.usedFallback,
@@ -195,7 +213,10 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       success: true,
     });
 
-    // Save non-sensitive document record in documents table
+    // Respect local document storage setting: never store raw text if user disabled local storage
+    const storedTextSetting = db.prepare("SELECT value FROM settings WHERE key = 'storeDocumentTextLocally'").get();
+    const shouldStoreText = storeDocumentText && (!storedTextSetting || storedTextSetting.value !== 'false');
+
     db.prepare(`
       INSERT INTO documents (filename, mimeType, sizeBytes, docType, extractedText, summary, extractedDataJson, status, createdAt)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'Processed', ?)
@@ -204,7 +225,7 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       processedDoc.mimeType,
       processedDoc.sizeBytes,
       extraction.documentType,
-      processedDoc.extractedText,
+      shouldStoreText ? processedDoc.extractedText : '',
       extraction.requiredAction,
       JSON.stringify({
         documentType: extraction.documentType,
@@ -215,6 +236,8 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
         dueTime: extraction.dueTime,
         priority: extraction.priority,
         category: extraction.category,
+        contentHash: processedDoc.contentHash,
+        localTextStored: shouldStoreText,
       }),
       new Date().toISOString()
     );
@@ -276,6 +299,7 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
           dueDate: extraction.dueDate,
           dueTime: extraction.dueTime,
           estimatedMinutes: extraction.estimatedMinutes,
+          sourceContentHash: processedDoc.contentHash,
         },
       });
       return getRunDetails(db, runId);
@@ -315,25 +339,63 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
     }
     finishStep(db, runId, 4, 'Completed', 'No duplicate active task found');
 
-    // STEP 5: Create Task in SQLite
+    // STEPS 5, 6, 7: Atomic SQLite transaction for Task + Reminders + Verification (prevents partial writes on failure)
     currentStepIdx = 5;
     assertCanProceed(db, runId);
     startStep(db, runId, 5);
-    const taskRes = executeTool({
-      db,
-      runId,
-      toolName: 'create_task',
-      input: {
-        title: extraction.title,
-        description: extraction.description,
-        priority: extraction.priority,
-        category: extraction.category,
-        dueDate: extraction.dueDate,
-        dueTime: extraction.dueTime,
-        estimatedMinutes: extraction.estimatedMinutes,
-      },
+
+    const dbMutationTx = db.transaction(() => {
+      const taskRes = executeTool({
+        db,
+        runId,
+        toolName: 'create_task',
+        input: {
+          title: extraction.title,
+          description: extraction.description,
+          priority: extraction.priority,
+          category: extraction.category,
+          dueDate: extraction.dueDate,
+          dueTime: extraction.dueTime,
+          estimatedMinutes: extraction.estimatedMinutes,
+        },
+      });
+      createdTask = taskRes.output;
+
+      const remRes = executeTool({
+        db,
+        runId,
+        toolName: 'schedule_reminder',
+        input: {
+          taskId: createdTask.taskId,
+          title: createdTask.title,
+          dueDate: createdTask.dueDate,
+          dueTime: createdTask.dueTime,
+        },
+      });
+      reminderOutput = remRes.output;
+
+      verification = verifyDatabaseChanges(db, {
+        runId,
+        expectedTaskId: createdTask.taskId,
+        expectedTitle: createdTask.title,
+        expectedDueDate: createdTask.dueDate,
+        expectedMinReminders: 1,
+      });
+
+      if (!verification.verified) {
+        const err = new Error(verification.summary);
+        err.code = 'DB_VERIFICATION_FAILED';
+        throw err;
+      }
+
+      return { taskRes, remRes };
     });
-    createdTask = taskRes.output;
+
+    const { taskRes, remRes } = dbMutationTx();
+
+    // Re-check cancellation before committing step progress/audit
+    assertCanProceed(db, runId);
+
     finishStep(db, runId, 5, 'Completed', `Created task #${createdTask.taskId}: "${createdTask.title}"`);
     recordAuditEvent(db, {
       runId,
@@ -345,22 +407,8 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       success: true,
     });
 
-    // STEP 6: Schedule Persistent Reminders
     currentStepIdx = 6;
-    assertCanProceed(db, runId);
     startStep(db, runId, 6);
-    const remRes = executeTool({
-      db,
-      runId,
-      toolName: 'schedule_reminder',
-      input: {
-        taskId: createdTask.taskId,
-        title: createdTask.title,
-        dueDate: createdTask.dueDate,
-        dueTime: createdTask.dueTime,
-      },
-    });
-    reminderOutput = remRes.output;
     finishStep(db, runId, 6, 'Completed', `Scheduled ${reminderOutput.scheduledCount} persistent reminder(s)`);
     recordAuditEvent(db, {
       runId,
@@ -372,20 +420,8 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       success: true,
     });
 
-    // STEP 7: Verify Database Changes
     currentStepIdx = 7;
-    assertCanProceed(db, runId);
     startStep(db, runId, 7);
-    verification = verifyDatabaseChanges(db, {
-      runId,
-      expectedTaskId: createdTask.taskId,
-      expectedTitle: createdTask.title,
-      expectedDueDate: createdTask.dueDate,
-      expectedMinReminders: 1,
-    });
-    if (!verification.verified) {
-      throw new Error(verification.summary);
-    }
     finishStep(db, runId, 7, 'Completed', verification.summary);
     recordAuditEvent(db, {
       runId,
@@ -428,7 +464,12 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
     const isKill = err.code === 'KILL_SWITCH_ACTIVE' || controller.signal.aborted;
     const status = isKill ? 'Stopped' : 'Failed';
 
-    finishStep(db, runId, currentStepIdx, isKill ? 'Stopped' : 'Failed', err.message);
+    // Do not clobber already-stopped steps if kill switch updated them
+    const currentStepRow = db.prepare('SELECT status FROM agent_steps WHERE runId = ? AND stepIndex = ?').get(runId, currentStepIdx);
+    if (!currentStepRow || currentStepRow.status !== 'Stopped') {
+      finishStep(db, runId, currentStepIdx, status, err.message);
+    }
+
     recordAuditEvent(db, {
       runId,
       action: isKill ? 'EMERGENCY_KILL_SWITCH_STOP' : 'WORKFLOW_FAILED_SAFELY',
@@ -445,7 +486,9 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
       status,
       killSwitchTriggered: isKill,
       errorMessage: err.message,
-      summary: isKill ? 'Workflow halted immediately by Emergency Kill Switch.' : `Workflow stopped safely: ${err.message}`,
+      summary: isKill
+        ? 'Workflow halted immediately by Emergency Kill Switch.'
+        : `Workflow stopped safely: ${err.message}`,
     });
 
     return getRunDetails(db, runId);
@@ -456,7 +499,49 @@ async function runLifeAdminWorkflow(db, { file = null, text = '', filename = 'do
   }
 }
 
-function approveRunAction(db, runId) {
+async function runLifeAdminWorkflow(db, options = {}) {
+  validatePreLaunch(db);
+  const runId = `run_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const startedAtMs = Date.now();
+  const inputMeta = {
+    filename: options.file ? options.file.originalname : (options.filename || 'document.txt'),
+    mimeType: options.file ? options.file.mimetype : (options.mimeType || 'text/plain'),
+    sizeBytes: options.file ? options.file.size : Buffer.byteLength(String(options.text || ''), 'utf8'),
+  };
+
+  createRunRecord(db, runId, 'life_admin_document_to_task', inputMeta);
+  registerRunController(runId, {
+    workflowTimeoutMs: options.workflowTimeoutMs || WORKFLOW_TIMEOUT_MS,
+  });
+
+  return executeRunPipeline(db, runId, startedAtMs, options);
+}
+
+function startLifeAdminWorkflowAsync(db, options = {}) {
+  validatePreLaunch(db);
+  const runId = `run_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const startedAtMs = Date.now();
+  const inputMeta = {
+    filename: options.file ? options.file.originalname : (options.filename || 'document.txt'),
+    mimeType: options.file ? options.file.mimetype : (options.mimeType || 'text/plain'),
+    sizeBytes: options.file ? options.file.size : Buffer.byteLength(String(options.text || ''), 'utf8'),
+  };
+
+  createRunRecord(db, runId, 'life_admin_document_to_task', inputMeta);
+  registerRunController(runId, {
+    workflowTimeoutMs: options.workflowTimeoutMs || WORKFLOW_TIMEOUT_MS,
+  });
+
+  setImmediate(() => {
+    executeRunPipeline(db, runId, startedAtMs, options).catch(() => {
+      // Errors are persisted inside executeRunPipeline
+    });
+  });
+
+  return getRunDetails(db, runId);
+}
+
+function approveRunAction(db, runId, overrides = {}) {
   const control = getControlState(db);
   if (control && (control.killSwitchActive || control.requiresRestart)) {
     const err = new Error('Cannot approve while Emergency Kill Switch is active. Restart Agent first.');
@@ -472,7 +557,61 @@ function approveRunAction(db, runId) {
     throw err;
   }
 
-  const proposed = JSON.parse(run.proposedActionJson || '{}');
+  const storedProposed = JSON.parse(run.proposedActionJson || '{}');
+  const proposed = {
+    ...storedProposed,
+    ...(overrides.title ? { title: String(overrides.title).trim() } : {}),
+    ...(overrides.dueDate ? { dueDate: String(overrides.dueDate).trim() } : {}),
+    ...(overrides.dueTime !== undefined ? { dueTime: String(overrides.dueTime).trim() } : {}),
+    ...(overrides.priority ? { priority: overrides.priority } : {}),
+    ...(overrides.category ? { category: overrides.category } : {}),
+  };
+
+  // Revalidate permissions & field integrity before execution
+  if (!proposed.title || !isValidIsoDate(proposed.dueDate) || !isValidTime(proposed.dueTime || '')) {
+    const err = new Error('Revalidation failed: approved action must include a valid title, calendar dueDate (YYYY-MM-DD), and valid dueTime.');
+    err.code = 'REVALIDATION_FAILED';
+    recordAuditEvent(db, {
+      runId,
+      action: 'APPROVAL_REVALIDATION_FAILED',
+      toolName: 'safetyValidator',
+      sanitizedInput: { title: proposed.title, dueDate: proposed.dueDate },
+      sanitizedOutput: { error: err.message },
+      permissionDecision: 'DENY',
+      success: false,
+      error: err.message,
+    });
+    throw err;
+  }
+
+  const recheckSafety = scanAndValidate({
+    extractedText: `${proposed.title}\n${proposed.description || ''}`,
+    extractionResult: {
+      title: proposed.title,
+      dueDate: proposed.dueDate,
+      dueTime: proposed.dueTime || '',
+      confidence: 0.9,
+      detectedDates: [proposed.dueDate],
+      hasAmbiguousDeadlines: false,
+    },
+  });
+
+  if (recheckSafety.blocked) {
+    const err = new Error(`Revalidation blocked execution: ${recheckSafety.findings.map((f) => f.message).join(' ')}`);
+    err.code = 'REVALIDATION_BLOCKED';
+    recordAuditEvent(db, {
+      runId,
+      action: 'APPROVAL_REVALIDATION_BLOCKED',
+      toolName: 'safetyValidator',
+      sanitizedInput: { title: proposed.title },
+      sanitizedOutput: { findings: recheckSafety.findings },
+      permissionDecision: 'DENY',
+      success: false,
+      error: err.message,
+    });
+    throw err;
+  }
+
   const dupRes = executeTool({
     db,
     runId,
@@ -485,41 +624,48 @@ function approveRunAction(db, runId) {
     throw err;
   }
 
+  const tx = db.transaction(() => {
+    const taskRes = executeTool({ db, runId, toolName: 'create_task', input: proposed });
+    const remRes = executeTool({
+      db,
+      runId,
+      toolName: 'schedule_reminder',
+      input: {
+        taskId: taskRes.output.taskId,
+        title: taskRes.output.title,
+        dueDate: taskRes.output.dueDate,
+        dueTime: taskRes.output.dueTime,
+      },
+    });
+    const verification = verifyDatabaseChanges(db, {
+      runId,
+      expectedTaskId: taskRes.output.taskId,
+      expectedTitle: taskRes.output.title,
+      expectedDueDate: taskRes.output.dueDate,
+      expectedMinReminders: 1,
+    });
+    if (!verification.verified) {
+      throw new Error(verification.summary);
+    }
+    return { taskRes, remRes, verification };
+  });
+
+  const { taskRes, remRes, verification } = tx();
+
   finishStep(db, runId, 4, 'Completed', 'Duplicate check passed on approval');
-  const taskRes = executeTool({ db, runId, toolName: 'create_task', input: proposed });
   finishStep(db, runId, 5, 'Completed', `Created task #${taskRes.output.taskId} after human approval`);
-
-  const remRes = executeTool({
-    db,
-    runId,
-    toolName: 'schedule_reminder',
-    input: {
-      taskId: taskRes.output.taskId,
-      title: taskRes.output.title,
-      dueDate: taskRes.output.dueDate,
-      dueTime: taskRes.output.dueTime,
-    },
-  });
   finishStep(db, runId, 6, 'Completed', `Scheduled ${remRes.output.scheduledCount} reminder(s)`);
-
-  const verification = verifyDatabaseChanges(db, {
-    runId,
-    expectedTaskId: taskRes.output.taskId,
-    expectedTitle: taskRes.output.title,
-    expectedDueDate: taskRes.output.dueDate,
-    expectedMinReminders: 1,
-  });
-  finishStep(db, runId, 7, verification.verified ? 'Completed' : 'Failed', verification.summary);
+  finishStep(db, runId, 7, 'Completed', verification.summary);
   finishStep(db, runId, 8, 'Completed', 'Approved workflow completed and stopped.');
 
   recordAuditEvent(db, {
     runId,
     action: 'HUMAN_APPROVED_EXECUTION',
     toolName: 'workflowExecutor',
-    sanitizedInput: { runId },
+    sanitizedInput: { runId, revalidated: true },
     sanitizedOutput: { taskId: taskRes.output.taskId, reminders: remRes.output.scheduledCount },
     permissionDecision: 'ALLOW_BY_APPROVAL',
-    success: verification.verified,
+    success: true,
     isStopEvent: true,
     verificationResult: verification.summary,
   });
@@ -550,29 +696,39 @@ function rejectRunAction(db, runId, reason = 'Rejected by user during approval g
   }
 
   const endedAt = new Date().toISOString();
-  db.prepare(`
-    UPDATE agent_runs
-    SET status = 'Stopped', endedAt = ?, requiresApproval = 0, summary = ?
-    WHERE id = ?
-  `).run(endedAt, reason, runId);
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE agent_runs
+      SET status = 'Stopped', endedAt = ?, requiresApproval = 0, summary = ?
+      WHERE id = ?
+    `).run(endedAt, reason, runId);
 
-  recordAuditEvent(db, {
-    runId,
-    action: 'HUMAN_REJECTED_EXECUTION',
-    toolName: 'workflowExecutor',
-    sanitizedInput: { runId },
-    sanitizedOutput: { status: 'Stopped', reason },
-    permissionDecision: 'DENY_BY_USER',
-    success: true,
-    isStopEvent: true,
+    db.prepare(`
+      UPDATE agent_steps
+      SET status = 'Stopped', endedAt = ?, message = ?
+      WHERE runId = ? AND status IN ('Pending', 'Running')
+    `).run(endedAt, reason, runId);
+
+    recordAuditEvent(db, {
+      runId,
+      action: 'HUMAN_REJECTED_EXECUTION',
+      toolName: 'workflowExecutor',
+      sanitizedInput: { runId },
+      sanitizedOutput: { status: 'Stopped', reason },
+      permissionDecision: 'DENY_BY_USER',
+      success: true,
+      isStopEvent: true,
+    });
   });
 
+  tx();
   return getRunDetails(db, runId);
 }
 
 module.exports = {
   WORKFLOW_STEPS,
   runLifeAdminWorkflow,
+  startLifeAdminWorkflowAsync,
   getRunDetails,
   approveRunAction,
   rejectRunAction,

@@ -1,7 +1,9 @@
+const { recordAuditEvent } = require('./auditLogger');
+
 const MAX_STEPS = 8;
 const MAX_RETRIES = 1;
-const STEP_TIMEOUT_MS = 10000;
-const WORKFLOW_TIMEOUT_MS = 30000;
+const DEFAULT_STEP_TIMEOUT_MS = 10000;
+const DEFAULT_WORKFLOW_TIMEOUT_MS = 30000;
 
 const activeRuns = new Map();
 
@@ -9,12 +11,20 @@ function getControlState(db) {
   return db.prepare('SELECT * FROM agent_control WHERE id = 1').get();
 }
 
-function registerRunController(runId) {
+function hasActiveRun(db) {
+  if (activeRuns.size > 0) return true;
+  const dbRunning = db.prepare("SELECT id FROM agent_runs WHERE status = 'Running' LIMIT 1").get();
+  return Boolean(dbRunning);
+}
+
+function registerRunController(runId, { maxSteps = MAX_STEPS, workflowTimeoutMs = DEFAULT_WORKFLOW_TIMEOUT_MS } = {}) {
   const controller = new AbortController();
   activeRuns.set(runId, {
     controller,
     startedAtMs: Date.now(),
     stepCount: 0,
+    maxSteps,
+    workflowTimeoutMs,
   });
   return controller;
 }
@@ -40,21 +50,21 @@ function assertCanProceed(db, runId) {
     throw err;
   }
 
-  if (Date.now() - runEntry.startedAtMs > WORKFLOW_TIMEOUT_MS) {
-    const err = new Error(`Workflow exceeded maximum execution timeout (${WORKFLOW_TIMEOUT_MS}ms).`);
+  if (Date.now() - runEntry.startedAtMs > runEntry.workflowTimeoutMs) {
+    const err = new Error(`Workflow exceeded maximum execution timeout (${runEntry.workflowTimeoutMs}ms).`);
     err.code = 'WORKFLOW_TIMEOUT';
     throw err;
   }
 
   runEntry.stepCount += 1;
-  if (runEntry.stepCount > MAX_STEPS) {
-    const err = new Error(`Workflow exceeded maximum allowed steps (${MAX_STEPS}).`);
+  if (runEntry.stepCount > runEntry.maxSteps) {
+    const err = new Error(`Workflow exceeded maximum allowed steps (${runEntry.maxSteps}).`);
     err.code = 'MAX_STEPS_EXCEEDED';
     throw err;
   }
 }
 
-async function runWithTimeout(fn, timeoutMs = STEP_TIMEOUT_MS, abortSignal = null) {
+async function runWithTimeout(fn, timeoutMs = DEFAULT_STEP_TIMEOUT_MS, abortSignal = null) {
   return new Promise((resolve, reject) => {
     if (abortSignal && abortSignal.aborted) {
       const err = new Error('Operation cancelled by Emergency Kill Switch.');
@@ -81,7 +91,7 @@ async function runWithTimeout(fn, timeoutMs = STEP_TIMEOUT_MS, abortSignal = nul
     }
 
     Promise.resolve()
-      .then(fn)
+      .then(() => fn(abortSignal))
       .then((res) => {
         clearTimeout(timer);
         if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
@@ -95,26 +105,94 @@ async function runWithTimeout(fn, timeoutMs = STEP_TIMEOUT_MS, abortSignal = nul
   });
 }
 
+function cancellableDelay(ms, abortSignal) {
+  return new Promise((resolve, reject) => {
+    if (!ms || ms <= 0) {
+      resolve();
+      return;
+    }
+    if (abortSignal && abortSignal.aborted) {
+      const err = new Error('Operation cancelled by Emergency Kill Switch.');
+      err.code = 'KILL_SWITCH_ACTIVE';
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Operation cancelled by Emergency Kill Switch.');
+      err.code = 'KILL_SWITCH_ACTIVE';
+      reject(err);
+    };
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
 function activateKillSwitch(db, reason = 'Emergency Stop triggered by user') {
   const now = new Date().toISOString();
+  const impactedRuns = db
+    .prepare("SELECT id FROM agent_runs WHERE status IN ('Running', 'Waiting for Approval')")
+    .all();
+
   db.prepare(`
     UPDATE agent_control
     SET killSwitchActive = 1, requiresRestart = 1, activatedAt = ?, reason = ?, updatedAt = ?
     WHERE id = 1
   `).run(now, reason, now);
 
-  // Abort all active in-flight runs
+  // Abort all active in-flight runs immediately
   for (const [, entry] of activeRuns.entries()) {
     entry.controller.abort();
   }
 
-  // Mark any Running/Waiting runs in DB as Stopped
-  db.prepare(`
-    UPDATE agent_runs
-    SET status = 'Stopped', killSwitchTriggered = 1, endedAt = ?, errorMessage = ?
-    WHERE status IN ('Running', 'Waiting for Approval')
-  `).run(now, reason);
+  // Persist Stopped state for any Running / Waiting runs and their incomplete steps
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE agent_runs
+      SET status = 'Stopped', killSwitchTriggered = 1, requiresApproval = 0, endedAt = ?, errorMessage = ?
+      WHERE status IN ('Running', 'Waiting for Approval')
+    `).run(now, reason);
 
+    for (const r of impactedRuns) {
+      db.prepare(`
+        UPDATE agent_steps
+        SET status = 'Stopped', endedAt = ?, message = ?
+        WHERE runId = ? AND status IN ('Running', 'Pending')
+      `).run(now, `Stopped by Emergency Kill Switch: ${reason}`, r.id);
+
+      recordAuditEvent(db, {
+        runId: r.id,
+        action: 'EMERGENCY_KILL_SWITCH_ACTIVATED',
+        toolName: 'executionController',
+        sanitizedInput: { reason },
+        sanitizedOutput: { status: 'Stopped', requiresRestart: true },
+        permissionDecision: 'HALT',
+        success: false,
+        error: reason,
+        isStopEvent: true,
+      });
+    }
+
+    if (impactedRuns.length === 0) {
+      recordAuditEvent(db, {
+        runId: 'system_control',
+        action: 'EMERGENCY_KILL_SWITCH_ACTIVATED',
+        toolName: 'executionController',
+        sanitizedInput: { reason },
+        sanitizedOutput: { status: 'Stopped', requiresRestart: true },
+        permissionDecision: 'HALT',
+        success: true,
+        isStopEvent: true,
+      });
+    }
+  });
+
+  tx();
   return getControlState(db);
 }
 
@@ -125,20 +203,33 @@ function restartController(db) {
     SET killSwitchActive = 0, requiresRestart = 0, reason = '', updatedAt = ?
     WHERE id = 1
   `).run(now);
+
+  recordAuditEvent(db, {
+    runId: 'system_control',
+    action: 'AGENT_CONTROLLER_RESTARTED',
+    toolName: 'executionController',
+    sanitizedInput: {},
+    sanitizedOutput: { killSwitchActive: false, requiresRestart: false },
+    permissionDecision: 'ALLOW',
+    success: true,
+  });
+
   return getControlState(db);
 }
 
 module.exports = {
   MAX_STEPS,
   MAX_RETRIES,
-  STEP_TIMEOUT_MS,
-  WORKFLOW_TIMEOUT_MS,
+  STEP_TIMEOUT_MS: DEFAULT_STEP_TIMEOUT_MS,
+  WORKFLOW_TIMEOUT_MS: DEFAULT_WORKFLOW_TIMEOUT_MS,
   activeRuns,
   getControlState,
+  hasActiveRun,
   registerRunController,
   unregisterRunController,
   assertCanProceed,
   runWithTimeout,
+  cancellableDelay,
   activateKillSwitch,
   restartController,
 };
