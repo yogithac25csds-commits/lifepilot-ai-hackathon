@@ -1,7 +1,7 @@
 const path = require("path");
 const Database = require("better-sqlite3");
 
-const dbPath = path.join(__dirname, "lifepilot.db");
+const dbPath = process.env.LIFEPILOT_DB_PATH || path.join(__dirname, "lifepilot.db");
 const db = new Database(dbPath);
 
 db.pragma("journal_mode = WAL");

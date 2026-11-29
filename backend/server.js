@@ -7,8 +7,9 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Import task routes
+// Import routes
 const taskRoutes = require('./routes/taskRoutes');
+const agentRoutes = require('./routes/agentRoutes');
 
 // Middleware
 app.use(cors());
@@ -26,16 +27,22 @@ app.get('/', (req, res) => {
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
-    message: 'LifePilot AI API is working!'
+    message: 'LifePilot AI API is working!',
+    aiEngineMode: process.env.GEMINI_API_KEY ? 'gemini-ready' : 'deterministic-fallback'
   });
 });
 
-// Task management API
+// APIs
 app.use('/api/tasks', taskRoutes);
+app.use('/api/agent', agentRoutes);
 
-// Start server
-app.listen(PORT, () => {
-  console.log(
-    `LifePilot AI server running at http://localhost:${PORT}`
-  );
-});
+// Start server when run directly
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(
+      `LifePilot AI server running at http://localhost:${PORT}`
+    );
+  });
+}
+
+module.exports = app;
